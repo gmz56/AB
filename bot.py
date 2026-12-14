@@ -1,4 +1,5 @@
 import os
+import io
 import json
 import time
 import random
@@ -9,6 +10,8 @@ import gc
 import yt_dlp
 import asyncio
 import smtplib
+import requests
+from PIL import Image, ImageDraw
 from email.message import EmailMessage
 from threading import Thread
 from flask import Flask, send_from_directory, render_template_string, request, jsonify
@@ -48,7 +51,7 @@ def load_db():
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception: pass
-    return {"users": [], "vips": [], "codes": [], "banned": [], "processed_payments": []}
+    return {"users": [], "vips": [], "codes": [], "banned": [], "processed_payments": [], "fn_skins": []}
 
 def save_db(db):
     with open(DATA_FILE, "w", encoding="utf-8") as f:
@@ -101,6 +104,51 @@ def send_email_receipt(to_email, subject, body, attachment_path=None):
     except Exception as e:
         logger.error(f"Email error: {e}")
         return False
+
+def build_locker_image(items):
+    cols = 8
+    cell_w, cell_h = 150, 170
+    padding = 12
+    header_h = 85
+
+    rows = max(1, (len(items) + cols - 1) // cols)
+    total_w = cols * cell_w + (cols + 1) * padding
+    total_h = header_h + rows * cell_h + (rows + 1) * padding
+
+    canvas = Image.new("RGB", (total_w, total_h), (10, 10, 12))
+    draw = ImageDraw.Draw(canvas)
+
+    draw.text((25, 28), f"LOCKER ITEMS ({len(items)})", fill=(255, 255, 255))
+
+    for idx, item in enumerate(items):
+        r = idx // cols
+        c = idx % cols
+        x = padding + c * (cell_w + padding)
+        y = header_h + padding + r * (cell_h + padding)
+
+        draw.rectangle([x, y, x + cell_w, y + cell_h], fill=(24, 24, 28), outline=(65, 65, 75))
+
+        img_url = item.get("image_url", "").strip()
+        if img_url.startswith("http"):
+            try:
+                resp = requests.get(img_url, timeout=6)
+                if resp.status_code == 200:
+                    icon = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+                    icon = icon.resize((105, 105))
+                    canvas.paste(icon, (x + 22, y + 8), icon)
+            except Exception:
+                pass
+
+        name = str(item.get("name", "ITEM"))[:16]
+        tag = str(item.get("tag", ""))[:16]
+        draw.text((x + 8, y + 122), name, fill=(255, 255, 255))
+        draw.text((x + 8, y + 144), tag, fill=(241, 196, 15))
+
+    out = io.BytesIO()
+    out.name = "locker_grid.png"
+    canvas.save(out, format="PNG")
+    out.seek(0)
+    return out
 
 # ==========================================
 # 1. واجهة الموقع التفاعلي (Flask HTML)
@@ -625,7 +673,7 @@ async def check_force_sub(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> b
         if member.status in ['creator', 'administrator', 'member']:
             return True
     except Exception:
-        return True  # تجنب التعطيل إذا لم يكن البوت مشرفاً في القناة
+        return True
     return False
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -649,6 +697,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🇸🇦 **أهلاً بك في البوت والمنصة الملكية**\n\n"
         f"حالة حسابك: **{vip_str}**\n\n"
         f"• أرسل رابط أي مقطع لتنزيله بصيغة (فيديو أو صوت MP3).\n"
+        f"• لعرض سكنات فورتنايت: `/myskins`\n"
+        f"• لإضافة سكن فورتنايت: `/addskin الاسم | الوسم | رابط_صورة_اختياري`\n"
+        f"• لتوليد صورة شبكة للخزانة: `/locker_img`\n"
         f"• للتفعيل عبر كود: `/redeem الكود`\n"
     )
     if user_id == ADMIN_ID:
@@ -684,6 +735,96 @@ async def user_redeem(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🎉 **تم تفعيل اشتراك VIP بحسابك بنجاح!**")
     else:
         await update.message.reply_text("❌ الكود غير صحيح أو مستخدم.")
+
+async def myskins_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if is_banned(user_id):
+        return
+    if not await check_force_sub(user_id, context):
+        await start(update, context)
+        return
+
+    db = load_db()
+    skins = db.get("fn_skins", [])
+
+    if not skins:
+        await update.message.reply_text(
+            "🎒 **قائمة سكنات فورتنايت فارغة حالياً.**\n\n"
+            "يمكنك إضافة سكن عبر الأمر:\n"
+            "`/addskin اسم السكن | الندرة أو الموسم`",
+            parse_mode="Markdown"
+        )
+        return
+
+    lines = [f"🎒 **سكنات فورتنايت المسجلة ({len(skins)}):**\n"]
+    for idx, item in enumerate(skins, start=1):
+        name = item.get("name", "بدون اسم")
+        tag = item.get("tag", "عام")
+        lines.append(f"{idx}. **{name}** — `{tag}`")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+async def addskin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id != ADMIN_ID and not is_vip(user_id):
+        await update.message.reply_text("⚠️ هذا الأمر متاح للأدمن أو أعضاء VIP فقط.")
+        return
+
+    raw_text = " ".join(context.args).strip()
+    if not raw_text:
+        await update.message.reply_text(
+            "⚠️ **طريقة الاستخدام:**\n"
+            "`/addskin Renegade Raider | Season 1 | https://...`",
+            parse_mode="Markdown"
+        )
+        return
+
+    parts = [p.strip() for p in raw_text.split("|")]
+    skin_name = parts[0] if len(parts) >= 1 and parts[0] else "ITEM"
+    skin_tag = parts[1] if len(parts) >= 2 and parts[1] else "عام"
+    image_url = parts[2] if len(parts) >= 3 and parts[2] else ""
+
+    db = load_db()
+    skins = db.setdefault("fn_skins", [])
+    skins.append({"name": skin_name, "tag": skin_tag, "image_url": image_url})
+    save_db(db)
+
+    await update.message.reply_text(
+        f"✅ تمت إضافة السكن: **{skin_name}** (`{skin_tag}`)",
+        parse_mode="Markdown"
+    )
+
+async def locker_img_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if is_banned(user_id):
+        return
+    if not await check_force_sub(user_id, context):
+        await start(update, context)
+        return
+
+    db = load_db()
+    skins = db.get("fn_skins", [])
+    if not skins:
+        await update.message.reply_text(
+            "⚠️ لا توجد عناصر مسجلة لتوليد الصورة. أضف عناصر أولاً عبر `/addskin`.",
+            parse_mode="Markdown"
+        )
+        return
+
+    msg = await update.message.reply_text("🎨 **جاري توليد صورة الخزانة...**", parse_mode="Markdown")
+    try:
+        img_stream = await asyncio.to_thread(build_locker_image, skins)
+        await context.bot.send_photo(
+            chat_id=user_id,
+            photo=img_stream,
+            caption=f"🎒 **صورة الخزانة ({len(skins)} عنصر)**",
+            parse_mode="Markdown"
+        )
+        await msg.delete()
+    except Exception as e:
+        logger.error(f"Locker image error: {e}")
+        await msg.edit_text("❌ حدث خطأ أثناء توليد أو إرسال صورة الخزانة.")
+    gc.collect()
 
 # ==========================================
 # 5. لوحة تحكم الأدمن (Admin Commands)
@@ -889,6 +1030,9 @@ def main():
     bot_app.add_handler(CommandHandler("start", start))
     bot_app.add_handler(CommandHandler("vip", vip_info_command))
     bot_app.add_handler(CommandHandler("redeem", user_redeem))
+    bot_app.add_handler(CommandHandler("myskins", myskins_command))
+    bot_app.add_handler(CommandHandler("addskin", addskin_command))
+    bot_app.add_handler(CommandHandler("locker_img", locker_img_command))
     
     # أوامر لوحة تحكم الأدمن
     bot_app.add_handler(CommandHandler("stats", admin_stats))
